@@ -510,44 +510,29 @@ void F4EEBodyGenUpdate::Run() {
 				continue;
 			}
 
-			for (UInt32 i = 0; i < 32; ++i) {
-				NiPointer<NiAVObject> slotNode(equipData[s]->slots[i].node);
+			for (UInt32 slotIndex = 0; slotIndex < ActorEquipData::kMaxSlots; ++slotIndex) {
+				NiPointer<NiAVObject> slotNode(equipData[s]->slots[slotIndex].node);
 				if (slotNode == nullptr || !g_bodyMorphInterface.IsNodeMorphable(slotNode)) {
 					continue;
 				}
 
-				NiPointer<NiNode> parent(slotNode->m_parent);
-				if (parent == nullptr) {
-					continue;
-				}
-
-				// Tear off any related overlays
-				if (g_bEnableOverlays) {
-					NiNode* rootNode = GetRootNode(actor, slotNode);
-					NiNode* overlayRoot = (rootNode != nullptr) ? g_overlayInterface.GetOverlayRoot(actor, rootNode) : nullptr;
-					if (overlayRoot != nullptr) {
-						g_overlayInterface.DestroyOverlaySlot(actor, overlayRoot, i);
-					}
-				}
-
-				parent->RemoveChild(slotNode);
+				g_bodyMorphInterface.ApplyMorphsToShapes(actor, slotNode);
 			}
 		}
 	}
-
-	auto* middleProcess = actor->middleProcess;
-	if (middleProcess != nullptr) {
-		CALL_MEMBER_FN(middleProcess, UpdateEquipment)(actor, 0x11);
-	}
-#ifdef _DEBUG_MOPRHING
-	else {
-		_MESSAGE("%s - Skipping Update for %s (%08X) no middle process", __FUNCTION__, CALL_MEMBER_FN(actor, GetReferenceName)(), actor->formID);
-	}
-#endif
 }
 
 #include "f4se/BSGraphics.h"
 #include "Morpher.h"
+
+namespace {
+	RelocAddr<void (*)(BSGraphics::Renderer*, BSGeometryData*)> BSGraphics_Renderer_IncRef(0x01D0C5C0);
+	RelocAddr<void (*)(BSGraphics::Renderer*, BSGeometryData*)> BSGraphics_Renderer_DecRef(0x01D0C5D0);
+
+	RelocAddr<void (*)(BSGeometry*, BSGeometryData*)> BSGeometry_SetRendererData(0x01BB15E0);
+
+	RelocAddr<void (*)(void*)> BSShaderProperty_ClearRenderPasses(0x027BC4C0);
+}
 
 bool BodyMorphInterface::ApplyMorphsToShape(Actor* actor, const MorphableShapePtr& morphableShape) {
 	// Don't allow dynamic shapes
@@ -566,13 +551,14 @@ bool BodyMorphInterface::ApplyMorphsToShape(Actor* actor, const MorphableShapePt
 	const bool isFemale = (npc != nullptr) && (CALL_MEMBER_FN(npc, GetSex)() == 1);
 
 	auto actorMorphs = GetMorphMap(actor, isFemale); // Get the actor's list of morphs
-	if (!actorMorphs) { // There's nothing to morph, lets just use the base mesh
+	NiPointer<NiBinaryExtraData> morphData(DYNAMIC_CAST(geometry->GetExtraData("MORPH_DATA"), NiExtraData, NiBinaryExtraData));
+	if (!actorMorphs && !morphData) { // No active morphs; restore the base mesh if it was previously morphed.
 		return false;
 	}
 
-	UInt64 vertexDesc = geometry->vertexDesc;
-	UInt32 vertexSize = geometry->GetVertexSize();
-	UInt32 blockSize = geometry->numVertices * vertexSize;
+	const UInt64 vertexDesc = geometry->vertexDesc;
+	const UInt32 vertexSize = static_cast<UInt32>(geometry->GetVertexSize());
+	const UInt32 blockSize = static_cast<UInt32>(geometry->numVertices) * vertexSize;
 
 	if (!Morpher::HasRequiredMorphFlags(vertexDesc)) {
 		return false;
@@ -611,15 +597,47 @@ bool BodyMorphInterface::ApplyMorphsToShape(Actor* actor, const MorphableShapePt
 	_DMESSAGE("%s - Morphing %s (%08X) (%s -> %s) through hook", __FUNCTION__, CALL_MEMBER_FN(actor, GetReferenceName)(), actor->formID, morphableShape->shapeName.c_str(), geometry->m_name.c_str());
 #endif
 
-	// Create the cloned copy
-	BSGeometryData* geomData = CALL_MEMBER_FN(g_renderManager, CreateBSGeometryData)(&blockSize, vertexData->vertexBlock, geometry->vertexDesc, baseData->triangleData);
-	if (geomData == nullptr) {
+	std::vector<UInt8> vertexBlock(blockSize);
+	auto* newBlock = vertexBlock.data();
+
+	auto* currentGeometry = geometry->geometryData;
+	if (!currentGeometry || currentGeometry->vertexDesc != vertexDesc || !currentGeometry->vertexData || !currentGeometry->vertexData->vertexBlock || !currentGeometry->triangleData || !currentGeometry->triangleData->triangles) {
+		_WARNING("%s - Actor: %08X Shape: %s - Current geometry data is incomplete or its vertex descriptor differs.\t[%s]", __FUNCTION__, actor->formID, morphableShape->shapeName.c_str(), morphableShape->morphPath.c_str());
 		return false;
 	}
 
-	auto* newBlock = geomData->vertexData->vertexBlock;
+	BSGraphics_Renderer_IncRef(g_renderManager, currentGeometry);
+
+	std::memcpy(newBlock, currentGeometry->vertexData->vertexBlock, blockSize);
+
+	if (!morphData) {
+		morphData = NiBinaryExtraData::Create("MORPH_DATA", blockSize);
+		if (!morphData || !morphData->binaryData) {
+			BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
+			_WARNING("%s - Actor: %08X Shape: %s - Failed to create MORPH_DATA or allocate its binary data.\t[%s]", __FUNCTION__, actor->formID, morphableShape->shapeName.c_str(), morphableShape->morphPath.c_str());
+			return false;
+		}
+
+		std::memcpy(morphData->binaryData, newBlock, blockSize);
+
+		if (!geometry->AddExtraData(morphData)) {
+			BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
+			_WARNING("%s - Actor: %08X Shape: %s - Failed to attach MORPH_DATA to the geometry.\t[%s]", __FUNCTION__, actor->formID, morphableShape->shapeName.c_str(), morphableShape->morphPath.c_str());
+			return false;
+		}
+	}
+
+	if (!morphData->binaryData || morphData->size != blockSize) {
+		BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
+		_WARNING("%s - Actor: %08X Shape: %s - MORPH_DATA binary data is null or its size differs from the vertex block.\t[%s]", __FUNCTION__, actor->formID, morphableShape->shapeName.c_str(), morphableShape->morphPath.c_str());
+		return false;
+	}
+
+	// Restore the original vertex block before applying morphs.
+	std::memcpy(newBlock, morphData->binaryData, blockSize);
 
 	Morpher::ApplyMorph(geometry, newBlock, newBlock, [&](Morpher::Vector3* verts, std::size_t numVerts) {
+		if (!actorMorphs) return; // Restore the baseline after removing the last morph.
 		std::lock_guard<std::mutex> actorMorphsGuard(actorMorphs->GetLock());
 
 		for (auto& actorMorph : *actorMorphs) {
@@ -640,12 +658,52 @@ bool BodyMorphInterface::ApplyMorphsToShape(Actor* actor, const MorphableShapePt
 		}
 	});
 
-	geometry->geometryData = geomData;
-
-	// We don't want to delete the original copy, but we'll release because we are forking (Don't know what the other ref is for?)
-	if (baseData->refCount > 2) {
-		InterlockedDecrement(&baseData->refCount);
+	UInt32 localSize = blockSize; // In/out argument: do not reuse it as blockSize.
+	BSGeometryData* geomData = CALL_MEMBER_FN(g_renderManager, CreateBSGeometryData)(&localSize, newBlock, vertexDesc, currentGeometry->triangleData);
+	if (!geomData) {
+		BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
+		_WARNING("%s - Actor: %08X Shape: %s - CreateBSGeometryData returned null.\t[%s]", __FUNCTION__, actor->formID, morphableShape->shapeName.c_str(), morphableShape->morphPath.c_str());
+		return false;
 	}
+
+	if (geometry->geometryData != currentGeometry || geometry->vertexDesc != vertexDesc) {
+		BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
+		BSGraphics_Renderer_DecRef(g_renderManager, geomData);
+		_WARNING("%s - Actor: %08X Shape: %s - Geometry data or vertex descriptor changed before replacement.\t[%s]", __FUNCTION__, actor->formID, morphableShape->shapeName.c_str(), morphableShape->morphPath.c_str());
+		return false;
+	}
+
+	BSGeometry_SetRendererData(geometry, geomData);
+	BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry); // Release the old geometry-owned reference.
+
+	// Cached render commands retain their own VB references. Rebuild them too.
+	if (geometry->shaderProperty.m_pObject) {
+		BSShaderProperty_ClearRenderPasses(geometry->shaderProperty.m_pObject);
+	}
+
+	// Existing overlay clones still reference the old geometry data.
+	NiNode* rootNode = GetRootNode(actor, geometry);
+	NiNode* overlayRoot = rootNode ? g_overlayInterface.GetOverlayRoot(actor, rootNode, false) : nullptr;
+	if (overlayRoot != nullptr) {
+		VisitObjects(overlayRoot, [&](NiAVObject* object) {
+			BSTriShape* overlay = object->GetAsBSTriShape();
+			if (overlay == nullptr || overlay->geometryData != currentGeometry) {
+				return false;
+			}
+
+			BSGraphics_Renderer_IncRef(g_renderManager, geomData);
+			BSGeometry_SetRendererData(overlay, geomData);
+			BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
+
+			if (overlay->shaderProperty.m_pObject) {
+				BSShaderProperty_ClearRenderPasses(overlay->shaderProperty.m_pObject);
+			}
+
+			return false;
+		});
+	}
+
+	BSGraphics_Renderer_DecRef(g_renderManager, currentGeometry);
 
 	return true;
 }
@@ -662,7 +720,7 @@ bool BodyMorphInterface::ApplyMorphsToShapes(Actor* actor, NiAVObject* slotNode)
 	GetMorphableShapes(slotNode, shapes);
 
 	if (g_bParallelShapes) {
-		concurrency::parallel_for_each(begin(shapes), end(shapes), [&](const MorphableShapePtr & shape) {
+		concurrency::parallel_for_each(begin(shapes), end(shapes), [&](const MorphableShapePtr& shape) {
 			ApplyMorphsToShape(actor, shape);
 		}, concurrency::static_partitioner());
 	}

@@ -1,4 +1,5 @@
 #include "BodyMorphInterface.h"
+#include "MorphResultCache.h"
 
 #include "BodyGenInterface.h"
 #include "OverlayInterface.h"
@@ -25,8 +26,8 @@
 #include <regex>
 #include <algorithm>
 #include <ppl.h>
-#include <atomic>
-#include <chrono>
+
+extern MorphResultCache g_morphResultCache;
 
 extern BodyGenInterface g_bodyGenInterface;
 extern BodyMorphInterface g_bodyMorphInterface;
@@ -636,26 +637,47 @@ bool BodyMorphInterface::ApplyMorphsToShape(Actor* actor, const MorphableShapePt
 	// Restore the original vertex block before applying morphs.
 	std::memcpy(newBlock, morphData->binaryData, blockSize);
 
-	Morpher::ApplyMorph(geometry, newBlock, newBlock, [&](Morpher::Vector3* verts, std::size_t numVerts) {
-		if (!actorMorphs) return; // Restore the baseline after removing the last morph.
-		std::lock_guard<std::mutex> actorMorphsGuard(actorMorphs->GetLock());
+	Morpher::ApplyMorph(geometry, newBlock, newBlock, g_morphResultCache, [&](Morpher::Vector3* verts, std::size_t numVerts) {
+		if (!actorMorphs) {
+			return; // Restore the baseline after removing the last morph.
+		}
 
-		for (auto& actorMorph : *actorMorphs) {
-			const auto effectiveValue = actorMorph.second->GetEffectiveValue();
-			if (effectiveValue == 0.0f) {
-				continue;
-			}
+		std::vector<MorphToApply> inputs;
+		{
+			std::lock_guard<std::mutex> guard(actorMorphs->GetLock());
 
-			auto morph = morphMap->GetVertexData(*actorMorph.first);
-			if (!morph) {
-				continue;
-			}
+			inputs.reserve(actorMorphs->size());
 
-			const auto outOfBounds = morph->ApplyMorph(static_cast<UInt16>(numVerts), reinterpret_cast<NiPoint3*>(verts), effectiveValue);
-			if (outOfBounds) {
-				_WARNING("%s - Shape: %s Morph: %s contained out of bounds vertices\t[%s]", __FUNCTION__, morphableShape->shapeName.c_str(), actorMorph.first->c_str(), morphableShape->morphPath.c_str());
+			for (const auto& actorMorph : *actorMorphs) {
+				const float factor = actorMorph.second->GetEffectiveValue();
+				if (factor == 0.0f) {
+					continue;
+				}
+
+				auto morph = morphMap->GetVertexData(*actorMorph.first);
+				if (morph) {
+					inputs.push_back({ std::move(morph), actorMorph.first, factor });
+				}
 			}
 		}
+
+		if (inputs.empty()) {
+			return;
+		}
+
+		g_morphResultCache.ApplyMorphs(verts, numVerts, inputs, [&]() {
+			bool valid = true;
+
+			for (const auto& input : inputs) {
+				const bool outOfBounds = input.morph->ApplyMorph(static_cast<UInt16>(numVerts), reinterpret_cast<NiPoint3*>(verts), input.factor);
+				if (outOfBounds) {
+					_WARNING("%s - Shape: %s Morph: %s contained out of bounds vertices\t[%s]", __FUNCTION__, morphableShape->shapeName.c_str(), input.name->c_str(), morphableShape->morphPath.c_str());
+					valid = false;
+				}
+			}
+
+			return valid;
+		});
 	});
 
 	UInt32 localSize = blockSize; // In/out argument: do not reuse it as blockSize.
@@ -712,9 +734,6 @@ bool BodyMorphInterface::ApplyMorphsToShapes(Actor* actor, NiAVObject* slotNode)
 	if (actor == nullptr || slotNode == nullptr) {
 		return false;
 	}
-
-	// Wait for setting morphMap
-	std::this_thread::sleep_for(std::chrono::microseconds(1));
 
 	std::vector<MorphableShapePtr> shapes;
 	GetMorphableShapes(slotNode, shapes);

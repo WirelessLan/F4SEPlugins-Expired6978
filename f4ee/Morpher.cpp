@@ -1,4 +1,5 @@
 #include "Morpher.h"
+#include "MorphResultCache.h"
 
 #include <cmath>
 #include <vector>
@@ -206,7 +207,7 @@ namespace Morpher {
 		return (vertexDesc & kRequiredMorphFlags) == kRequiredMorphFlags;
 	}
 
-	void ApplyMorph(BSTriShape* geometry, UInt8* srcBlock, UInt8* dstBlock, const std::function<void(Morpher::Vector3*, std::size_t)>& morph) {
+	void ApplyMorph(BSTriShape* geometry, UInt8* srcBlock, UInt8* dstBlock, MorphResultCache& resultCache, const std::function<void(Morpher::Vector3*, std::size_t)>& morph) {
 		UInt64 vertexDesc = geometry->vertexDesc;
 		UInt32 vertexSize = geometry->GetVertexSize();
 		BSGeometryData* geomData = geometry->geometryData;
@@ -245,9 +246,14 @@ namespace Morpher {
 
 		morph(buffers.vertices(), numVertices);
 
-		Morpher::Triangle* triangles = reinterpret_cast<Morpher::Triangle*>(geomData->triangleData->triangles);
-		RecalcNormals(buffers, geometry->numTriangles, triangles);
-		CalcTangentSpace(buffers, geometry->numTriangles, triangles);
+		auto* triangles = reinterpret_cast<Morpher::Triangle*>(geomData->triangleData->triangles);
+		const auto numTriangles = geometry->numTriangles;
+
+		resultCache.ApplyNormalsAndTangents(buffers.vertices(), (numVertices != 0 ? &buffers.uv(0) : nullptr), numVertices, triangles, numTriangles, (numVertices != 0 ? &buffers.tangent(0) : nullptr), [&buffers, triangles, numTriangles]() {
+			RecalcNormals(buffers, numTriangles, triangles);
+			CalcTangentSpace(buffers, numTriangles, triangles);
+			return true;
+		});
 
 		vertexBlock = dstBlock ? dstBlock : geomData->vertexData->vertexBlock;
 		for (UInt32 i = 0; i < numVertices; ++i)

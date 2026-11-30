@@ -11,6 +11,7 @@
 
 #include "CharGenInterface.h"
 #include "BodyMorphInterface.h"
+#include "MorphResultCache.h"
 #include "BodyGenInterface.h"
 #include "OverlayInterface.h"
 #include "TransformInterface.h"
@@ -36,6 +37,7 @@
 CharGenInterface g_charGenInterface;
 BodyGenInterface g_bodyGenInterface;
 BodyMorphInterface g_bodyMorphInterface;
+MorphResultCache g_morphResultCache;
 OverlayInterface g_overlayInterface;
 StringTable g_stringTable;
 SkinInterface g_skinInterface;
@@ -580,6 +582,11 @@ bool F4SEPlugin_Load(const F4SEInterface * skse)
 	if(F4EEGetConfigValue("BodyMorph", "uMaxCache", &uMaxCache))
 	{
 		g_bodyMorphInterface.SetCacheLimit(uMaxCache);
+	}
+	UInt64 uMaxMorphResultCache;
+	if(F4EEGetConfigValue("BodyMorph", "uMaxMorphResultCache", &uMaxMorphResultCache))
+	{
+		g_morphResultCache.SetCacheLimit(uMaxMorphResultCache);
 	}
 	F4EEGetConfigValue("BodyMorph", "bParallelShapes", &g_bParallelShapes);
 

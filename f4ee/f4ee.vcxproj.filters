@@ -385,6 +385,9 @@
     <ClInclude Include="MorphResultCache.h">
       <Filter>utils</Filter>
     </ClInclude>
+    <ClInclude Include="xxhash.h">
+      <Filter>utils</Filter>
+    </ClInclude>
     <ClInclude Include="BodyMorphInterface.h">
       <Filter>Interfaces\BodyGen</Filter>
     </ClInclude>

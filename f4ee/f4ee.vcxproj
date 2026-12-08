@@ -231,6 +231,7 @@
     <ClInclude Include="kd_matcher.hpp" />
     <ClInclude Include="Morpher.h" />
     <ClInclude Include="MorphResultCache.h" />
+    <ClInclude Include="xxhash.h" />
     <ClInclude Include="OverlayInterface.h" />
     <ClInclude Include="PapyrusBodyGen.h" />
     <ClInclude Include="PapyrusOverlays.h" />
